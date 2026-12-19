@@ -1,7 +1,13 @@
-param([switch]$ElevatedChild)
+param(
+    [switch]$ElevatedChild,
+    [string]$ConfigPath = (Join-Path $PSScriptRoot '.env'),
+    [string]$RuntimeDirectory = $PSScriptRoot,
+    [ValidateSet('Toggle', 'Connect', 'Disconnect', 'Status')]
+    [string]$Action = 'Toggle'
+)
 
 $ErrorActionPreference = 'Stop'
-$directory = $PSScriptRoot
+$directory = $RuntimeDirectory
 $statePath = Join-Path $directory '.iodine-state.json'
 $temporaryStatePath = Join-Path $directory '.iodine-state.tmp'
 $backupStatePath = Join-Path $directory '.iodine-state.bak'
@@ -22,7 +28,7 @@ function Save-State($State) {
 }
 
 function Read-Config {
-    $path = Join-Path $directory '.env'
+    $path = $ConfigPath
     if (-not (Test-Path -LiteralPath $path)) { throw 'Missing .env file.' }
     $values = @{}
     $number = 0
@@ -124,11 +130,41 @@ function Invoke-Toggle {
             $lock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
         } catch { throw 'Another toggle operation is running, or the lock file is inaccessible.' }
 
+        if ($Action -eq 'Status') {
+            $result = @{ State = 'Disconnected' }
+            if (Test-Path -LiteralPath $statePath) {
+                $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+                if ($state.Version -ne 1) { throw 'Unrecognized state file; no changes were made.' }
+                $result.State = 'Cleanup required'
+                $result.Peer = $state.Gateway
+                $process = $null
+                $adapter = $null
+                if ($state.Pid) { $process = Get-Process -Id $state.Pid -ErrorAction SilentlyContinue }
+                if ($state.AdapterIndex) { $adapter = Get-MatchingAdapter $state.AdapterIndex $state.AdapterGuid }
+                if ($state.Connected -and $process -and $process.StartTime.ToUniversalTime().Ticks -eq [long]$state.StartTicks -and
+                    $process.Path -ieq $state.Executable -and $adapter) {
+                    $result.State = 'Connected'
+                    $addresses = @(Get-NetIPAddress -InterfaceIndex $state.AdapterIndex -AddressFamily IPv4 -ErrorAction Stop)
+                    $statistics = Get-NetAdapterStatistics -Name $adapter.Name -IncludeHidden -ErrorAction Stop
+                    $result.Local = ($addresses.IPAddress -join ', ')
+                    $result.Received = $statistics.ReceivedBytes
+                    $result.Sent = $statistics.SentBytes
+                }
+            }
+            $result | ConvertTo-Json -Compress
+            return
+        }
+
         if (Test-Path -LiteralPath $statePath) {
+            if ($Action -eq 'Connect') { throw 'A tunnel session already exists; disconnect or clean it up first.' }
             $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
             if ($state.Version -ne 1) { throw 'Unrecognized state file; no changes were made.' }
             Remove-Session $state
             Write-Host 'Tunnel disconnected; recorded routes and DNS changes removed.'
+            return
+        }
+        if ($Action -eq 'Disconnect') {
+            Write-Host 'No recorded tunnel session to disconnect.'
             return
         }
 
@@ -138,7 +174,7 @@ function Invoke-Toggle {
         $domainPattern = '(?i)(?:^|[\s"])' + [regex]::Escape($config.TUNNEL_DOMAIN) + '(?:[\s"]|$)'
         $matching = @($processes | Where-Object { $_.CommandLine -match $serverPattern -and $_.CommandLine -match $domainPattern })
         if ($matching.Count -gt 1) { throw 'Multiple matching iodine processes exist; stop them manually.' }
-        if ($matching.Count -eq 1) {
+        if ($matching.Count -eq 1 -and $Action -eq 'Toggle') {
             Stop-Process -Id $matching[0].ProcessId
             Write-Host 'Stopped the matching unmanaged iodine process. Its externally configured routes and DNS were not changed.'
             return
@@ -160,7 +196,7 @@ function Invoke-Toggle {
         $state = @{
             Version = 1; Pid = 0; StartTicks = 0; Executable = $executable
             AdapterIndex = 0; AdapterGuid = ''; DnsAttempted = $false
-            DnsServer = $config.DNS_SERVER; Routes = @()
+            DnsServer = $config.DNS_SERVER; Gateway = $config.TUNNEL_GATEWAY; Connected = $false; Routes = @()
         }
         Save-State $state
         try {
@@ -181,14 +217,14 @@ function Invoke-Toggle {
             for ($i = 0; $i -lt 120; $i++) {
                 Start-Sleep -Seconds 1
                 $process.Refresh()
-                if ($process.HasExited) { throw "Iodine exited; check .iodine-stderr.log (exit code $($process.ExitCode))." }
+                if ($process.HasExited) { throw "Iodine exited; check $stderrPath (exit code $($process.ExitCode))." }
                 if ((Test-Path -LiteralPath $stderrPath) -and
                     (Select-String -LiteralPath $stderrPath -SimpleMatch 'Connection setup complete, transmitting data.' -Quiet)) {
                     $ready = $true
                     break
                 }
             }
-            if (-not $ready) { throw 'Iodine did not finish connecting within two minutes; check .iodine-stderr.log.' }
+            if (-not $ready) { throw "Iodine did not finish connecting within two minutes; check $stderrPath." }
             $adapter = Get-NetAdapter -Name 'DNS Tunnel' -IncludeHidden
             $state.AdapterIndex = $adapter.ifIndex
             $state.AdapterGuid = $adapter.InterfaceGuid.ToString()
@@ -204,6 +240,8 @@ function Invoke-Toggle {
             $state.DnsAttempted = $true
             Save-State $state
             Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses $config.DNS_SERVER
+            $state.Connected = $true
+            Save-State $state
             Write-Host 'Tunnel connected. IPv6 and more-specific routes can bypass it; iodine is not encrypted.'
         } catch {
             $failure = $_
@@ -217,6 +255,9 @@ function Invoke-Toggle {
 
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    if ($Action -ne 'Toggle' -or $ConfigPath -ne (Join-Path $PSScriptRoot '.env') -or $RuntimeDirectory -ne $PSScriptRoot) {
+        throw 'This operation requires an elevated process.'
+    }
     Write-Host 'Requesting administrator approval to change the tunnel and network settings...'
     $arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -ElevatedChild'
     $child = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Verb RunAs -ArgumentList $arguments -Wait -PassThru
@@ -225,6 +266,7 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 }
 
 try {
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new()
     Invoke-Toggle
 } catch {
     Write-Error -ErrorAction Continue $_
