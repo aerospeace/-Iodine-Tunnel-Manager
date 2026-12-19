@@ -1,0 +1,7 @@
+.env
+.iodine-state.json
+.iodine-state.tmp
+.iodine-state.bak
+.iodine.lock
+.iodine-stdout.log
+.iodine-stderr.log
