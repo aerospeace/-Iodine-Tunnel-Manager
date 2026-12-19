@@ -2,9 +2,12 @@ param(
     [switch]$ElevatedChild,
     [string]$ConfigPath = (Join-Path $PSScriptRoot '.env'),
     [string]$RuntimeDirectory = $PSScriptRoot,
+    [string]$CancelPath = '',
     [ValidateSet('Toggle', 'Connect', 'Disconnect', 'Status')]
     [string]$Action = 'Toggle'
 )
+
+if (-not $CancelPath) { $CancelPath = Join-Path $RuntimeDirectory '.iodine-cancel' }
 
 $ErrorActionPreference = 'Stop'
 $directory = $RuntimeDirectory
@@ -63,6 +66,12 @@ function Get-MatchingAdapter($Index, $Guid) {
     $adapter = Get-NetAdapter -InterfaceIndex $Index -IncludeHidden -ErrorAction SilentlyContinue
     if ($adapter -and $adapter.InterfaceGuid.ToString() -eq $Guid) { return $adapter }
     return $null
+}
+
+function Assert-NotCancelled {
+    if ($Action -eq 'Connect' -and (Test-Path -LiteralPath $CancelPath)) {
+        throw 'Connection cancelled; cleaning up the tunnel setup.'
+    }
 }
 
 function Add-TrackedRoute($State, $Prefix, $Index, $NextHop, $Guid) {
@@ -200,6 +209,7 @@ function Invoke-Toggle {
         }
         Save-State $state
         try {
+            Assert-NotCancelled
             Add-TrackedRoute $state "$($config.TUNNEL_SERVER)/32" $direct.InterfaceIndex $direct.NextHop $physical.InterfaceGuid.ToString()
             $previous = [Environment]::GetEnvironmentVariable('IODINE_PASS', 'Process')
             try {
@@ -215,6 +225,7 @@ function Invoke-Toggle {
             Write-Host 'Connecting; iodine may take up to two minutes to probe the tunnel...'
             $ready = $false
             for ($i = 0; $i -lt 120; $i++) {
+                Assert-NotCancelled
                 Start-Sleep -Seconds 1
                 $process.Refresh()
                 if ($process.HasExited) { throw "Iodine exited; check $stderrPath (exit code $($process.ExitCode))." }
@@ -225,6 +236,7 @@ function Invoke-Toggle {
                 }
             }
             if (-not $ready) { throw "Iodine did not finish connecting within two minutes; check $stderrPath." }
+            Assert-NotCancelled
             $adapter = Get-NetAdapter -Name 'DNS Tunnel' -IncludeHidden
             $state.AdapterIndex = $adapter.ifIndex
             $state.AdapterGuid = $adapter.InterfaceGuid.ToString()
@@ -232,6 +244,7 @@ function Invoke-Toggle {
             if (-not (Test-Connection -ComputerName $config.TUNNEL_GATEWAY -Count 1 -Quiet)) {
                 throw 'The configured tunnel gateway did not respond.'
             }
+            Assert-NotCancelled
             $existingDns = @((Get-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4).ServerAddresses | Where-Object { $_ })
             if ($existingDns.Count -gt 0) { throw 'The tunnel adapter already has IPv4 DNS settings; they will not be overwritten.' }
             Set-NetIPInterface -InterfaceIndex $adapter.ifIndex -AddressFamily IPv4 -InterfaceMetric 1
@@ -240,6 +253,7 @@ function Invoke-Toggle {
             $state.DnsAttempted = $true
             Save-State $state
             Set-DnsClientServerAddress -InterfaceIndex $adapter.ifIndex -ServerAddresses $config.DNS_SERVER
+            Assert-NotCancelled
             $state.Connected = $true
             Save-State $state
             Write-Host 'Tunnel connected. IPv6 and more-specific routes can bypass it; iodine is not encrypted.'

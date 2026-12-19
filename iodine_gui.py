@@ -22,16 +22,26 @@ LABELS = (
     "Tunnel domain", "Server IPv4", "Server port", "Tunnel gateway IPv4",
     "DNS server IPv4", "iodine.exe", "Tunnel password",
 )
+BASE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+BUNDLED_IODINE = BASE_DIR / "iodine" / "iodine.exe"
+LEGACY_IODINE = r"%USERPROFILE%\scoop\apps\iodine\current\bin\iodine.exe"
+
+
+def default_iodine_exe():
+    if getattr(sys, "frozen", False) and BUNDLED_IODINE.is_file():
+        return str(BUNDLED_IODINE)
+    return LEGACY_IODINE
+
+
 DEFAULTS = {
     "TUNNEL_DOMAIN": "",
     "TUNNEL_SERVER": "",
     "TUNNEL_PORT": "53",
     "TUNNEL_GATEWAY": "",
     "DNS_SERVER": "1.1.1.1",
-    "IODINE_EXE": r"%USERPROFILE%\scoop\apps\iodine\current\bin\iodine.exe",
+    "IODINE_EXE": default_iodine_exe(),
     "TUNNEL_PASSWORD": "",
 }
-BASE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 POWERSHELL = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
 
 
@@ -60,6 +70,16 @@ def serialize_config(values):
         if "\n" in values[key] or "\r" in values[key]:
             raise ValueError(f"{key} cannot contain a newline.")
     return "".join(f"{key}={values[key]}\n" for key in KEYS)
+
+
+def prefer_bundled_iodine(values):
+    if not BUNDLED_IODINE.is_file():
+        return values
+    configured = os.path.normcase(os.path.expandvars(values["IODINE_EXE"]))
+    legacy = os.path.normcase(os.path.expandvars(LEGACY_IODINE))
+    if configured != legacy:
+        return values
+    return {**values, "IODINE_EXE": str(BUNDLED_IODINE)}
 
 
 def validate_config(values):
@@ -91,16 +111,45 @@ def write_config(path, values):
         temporary.unlink(missing_ok=True)
 
 
-def backend(action, directory, config_path):
+def backend(action, directory, config_path, cancel_path):
     command = [
         str(POWERSHELL), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
         "-File", str(BASE_DIR / "toggle-iodine.ps1"),
         "-Action", action, "-RuntimeDirectory", str(directory), "-ConfigPath", str(config_path),
+        "-CancelPath", str(cancel_path),
     ]
+    timeout = 180 if action == "Connect" else 45
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if action == "Connect":
+        log_path = directory / ".gui-connect.log"
+        try:
+            with log_path.open("w", encoding="utf-8") as log:
+                try:
+                    completed = subprocess.run(
+                        command, stdout=log, stderr=subprocess.STDOUT,
+                        timeout=timeout, creationflags=creationflags,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    log.flush()
+                    details = log_path.read_text(encoding="utf-8", errors="replace").strip()
+                    try:
+                        backend("Disconnect", directory, config_path, cancel_path)
+                    except RuntimeError as cleanup_error:
+                        details = f"{details}\nCleanup also failed: {cleanup_error}".strip()
+                    raise RuntimeError(
+                        f"Connection timed out after {timeout} seconds. "
+                        f"Cleanup was attempted. See {log_path}.\n{details}"
+                    ) from exc
+            output = log_path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError as exc:
+            raise RuntimeError(f"Could not write or read the connection log {log_path}: {exc}") from exc
+        if completed.returncode:
+            raise RuntimeError(output or f"PowerShell exited with code {completed.returncode}.")
+        return output
+
     completed = subprocess.run(
         command, capture_output=True, encoding="utf-8", errors="replace",
-        timeout=180 if action == "Connect" else 45,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout=timeout, creationflags=creationflags,
     )
     if completed.returncode:
         raise RuntimeError(completed.stderr.strip() or completed.stdout.strip() or f"PowerShell exited with code {completed.returncode}.")
@@ -126,9 +175,12 @@ class Application:
         self.root = root
         self.directory = directory
         self.config_path = directory / "config.env"
+        self.cancel_path = directory / ".iodine-cancel"
         self.events = queue.Queue()
         self.busy = False
+        self.active_action = None
         self.closing = False
+        self.cancel_requested = False
         self.status_failed = False
         self.load_failed = False
         self.last_sample = None
@@ -187,6 +239,7 @@ class Application:
         except (OSError, UnicodeError, ValueError) as exc:
             messagebox.showerror("Import failed", str(exc))
             return
+        values = prefer_bundled_iodine(values)
         for key, value in values.items():
             self.variables[key].set(value)
 
@@ -200,9 +253,11 @@ class Application:
             self.load_failed = True
             messagebox.showerror("Configuration error", f"Could not load {self.config_path}:\n{exc}\n\nCorrect the file or save new settings.")
             return
+        original_values = values
+        values = prefer_bundled_iodine(values)
         for key, value in values.items():
             self.variables[key].set(value)
-        self.saved = values
+        self.saved = original_values
 
     def save_config(self):
         if self.load_failed and not messagebox.askyesno("Replace configuration?", f"The existing configuration could not be loaded. Replace {self.config_path}?"):
@@ -226,9 +281,21 @@ class Application:
     def run(self, action, values=None):
         if self.busy:
             return
+        if action == "Connect":
+            try:
+                self.cancel_path.unlink(missing_ok=True)
+            except OSError as exc:
+                messagebox.showerror("Could not start connection", str(exc))
+                return
         self.busy = True
+        self.active_action = action
         self.connect_button.state(["disabled"])
-        self.disconnect_button.state(["disabled"])
+        if action == "Connect":
+            self.disconnect_button.configure(text="Cancel connection")
+            self.disconnect_button.state(["!disabled"])
+        else:
+            self.disconnect_button.configure(text="Disconnect / clean up")
+            self.disconnect_button.state(["disabled"])
         if action != "Status":
             self.status.set("Connecting..." if action == "Connect" else "Disconnecting...")
 
@@ -239,7 +306,10 @@ class Application:
             try:
                 if values is not None:
                     write_config(snapshot, values)
-                result = backend(action, self.directory, snapshot if values is not None else self.config_path)
+                result = backend(
+                    action, self.directory, snapshot if values is not None else self.config_path,
+                    self.cancel_path,
+                )
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 error = str(exc)
             finally:
@@ -248,6 +318,12 @@ class Application:
                         snapshot.unlink(missing_ok=True)
                     except OSError as exc:
                         cleanup_error = f"Could not remove temporary configuration {snapshot}: {exc}"
+                        error = f"{error}\n{cleanup_error}" if error else cleanup_error
+                if action == "Connect":
+                    try:
+                        self.cancel_path.unlink(missing_ok=True)
+                    except OSError as exc:
+                        cleanup_error = f"Could not remove cancellation request {self.cancel_path}: {exc}"
                         error = f"{error}\n{cleanup_error}" if error else cleanup_error
                 self.events.put((action, result, error))
         threading.Thread(target=worker, daemon=True).start()
@@ -263,6 +339,16 @@ class Application:
             self.run("Connect", values)
 
     def disconnect(self):
+        if self.busy and self.active_action == "Connect":
+            try:
+                self.cancel_path.touch(exist_ok=True)
+            except OSError as exc:
+                messagebox.showerror("Could not cancel connection", str(exc))
+                return
+            self.cancel_requested = True
+            self.disconnect_button.state(["disabled"])
+            self.status.set("Stopping connection and cleaning up...")
+            return
         self.run("Disconnect")
 
     def refresh(self):
@@ -298,18 +384,34 @@ class Application:
                 action, result, error = self.events.get_nowait()
                 if action != "Cleanup":
                     self.busy = False
+                    self.active_action = None
                     self.connect_button.state(["!disabled"])
                     self.disconnect_button.state(["!disabled"])
                 if error:
                     self.status.set(f"{action} failed")
-                    messagebox.showerror("Tunnel error", error)
+                    cancelled = (
+                        action == "Connect" and self.cancel_requested and
+                        "Connection cancelled; cleaning up the tunnel setup." in error and
+                        "Cleanup failed:" not in error
+                    )
+                    if cancelled:
+                        self.status.set("Connection cancelled; cleanup complete")
+                    else:
+                        messagebox.showerror("Tunnel error", error)
                     if action == "Status":
                         self.status_failed = True
+                    self.cancel_requested = False
                     if self.closing:
-                        self.closing = False
+                        if action == "Disconnect":
+                            self.closing = False
+                        else:
+                            self.run("Disconnect")
+                    elif cancelled:
+                        self.run("Status")
                 elif action == "Status":
                     try:
                         self.update_status(result)
+                        self.cleanup_stale_snapshot()
                         self.status_failed = False
                     except (ValueError, KeyError, TypeError) as exc:
                         self.status.set("Status unavailable")
@@ -319,14 +421,32 @@ class Application:
                     self.root.destroy()
                     return
                 else:
+                    self.cancel_requested = False
+                    if self.closing:
+                        self.run("Disconnect")
+                        continue
                     self.run("Status")
         except queue.Empty:
             pass
         self.root.after(100, self.drain_events)
 
+    def cleanup_stale_snapshot(self):
+        snapshot = self.directory / ".connect.env"
+        try:
+            snapshot.unlink(missing_ok=True)
+            self.cancel_path.unlink(missing_ok=True)
+        except OSError as exc:
+            messagebox.showerror("Temporary file cleanup failed", str(exc))
+
     def close(self):
         if self.busy:
-            messagebox.showinfo("Operation in progress", "Wait for the current operation to finish before closing.")
+            if self.active_action == "Connect":
+                self.closing = True
+                self.disconnect()
+            elif self.active_action == "Status":
+                self.closing = True
+            else:
+                self.closing = True
             return
         if self.offer_save():
             self.closing = True

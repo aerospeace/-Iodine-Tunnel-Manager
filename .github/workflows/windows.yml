@@ -20,6 +20,9 @@ jobs:
       - name: Build application
         shell: pwsh
         run: python -m PyInstaller --noconfirm --clean --windowed --uac-admin --name "Iodine Tunnel" --add-data "toggle-iodine.ps1;." iodine_gui.py
+      - name: Download and verify iodine
+        shell: pwsh
+        run: .\download-iodine.ps1 -DestinationPath ".\dist\Iodine Tunnel\_internal\iodine"
       - name: Build installer
         shell: pwsh
         run: |

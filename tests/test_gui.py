@@ -52,17 +52,71 @@ class ConfigurationTests(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 gui.validate_config({**VALID, **changed})
 
+    def test_existing_default_iodine_path_migrates_to_bundled_client(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundled = Path(temporary) / "iodine" / "iodine.exe"
+            bundled.parent.mkdir()
+            bundled.touch()
+            with mock.patch.object(gui, "BUNDLED_IODINE", bundled):
+                migrated = gui.prefer_bundled_iodine({**VALID, "IODINE_EXE": gui.LEGACY_IODINE})
+                custom = gui.prefer_bundled_iodine({**VALID, "IODINE_EXE": r"C:\custom\iodine.exe"})
+        self.assertEqual(migrated["IODINE_EXE"], str(bundled))
+        self.assertEqual(custom["IODINE_EXE"], r"C:\custom\iodine.exe")
+
+    def test_frozen_build_defaults_to_bundled_iodine_only_when_present(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            bundled = Path(temporary) / "iodine" / "iodine.exe"
+            bundled.parent.mkdir()
+            with mock.patch.object(gui, "BUNDLED_IODINE", bundled), mock.patch.object(gui.sys, "frozen", True, create=True):
+                self.assertEqual(gui.default_iodine_exe(), gui.LEGACY_IODINE)
+                bundled.touch()
+                self.assertEqual(gui.default_iodine_exe(), str(bundled))
+
 
 class BackendTests(unittest.TestCase):
     @mock.patch("iodine_gui.subprocess.run")
     def test_backend_passes_paths_as_arguments_and_reports_errors(self, run):
-        run.return_value = subprocess.CompletedProcess([], 1, "", "specific failure")
-        with self.assertRaisesRegex(RuntimeError, "specific failure"):
-            gui.backend("Connect", Path(r"C:\path with spaces"), Path(r"C:\another path\config.env"))
-        command = run.call_args.args[0]
-        self.assertIn(str(Path(r"C:\path with spaces")), command)
-        self.assertIn(str(Path(r"C:\another path\config.env")), command)
-        self.assertNotIn(VALID["TUNNEL_PASSWORD"], command)
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / "path with spaces"
+            directory.mkdir()
+            config = directory / "another config.env"
+            cancel = directory / ".iodine-cancel"
+
+            def write_error(command, **kwargs):
+                kwargs["stdout"].write("specific failure\n")
+                return subprocess.CompletedProcess(command, 1)
+
+            run.side_effect = write_error
+            with self.assertRaisesRegex(RuntimeError, "specific failure"):
+                gui.backend("Connect", directory, config, cancel)
+            command = run.call_args.args[0]
+            self.assertIn(str(directory), command)
+            self.assertIn(str(config), command)
+            self.assertIn(str(cancel), command)
+            self.assertNotIn(VALID["TUNNEL_PASSWORD"], command)
+            self.assertNotIn("capture_output", run.call_args.kwargs)
+            self.assertEqual(run.call_args.kwargs["stderr"], subprocess.STDOUT)
+
+            def write_success(command, **kwargs):
+                kwargs["stdout"].write("Tunnel connected\n")
+                return subprocess.CompletedProcess(command, 0)
+
+            run.side_effect = write_success
+            self.assertEqual(gui.backend("Connect", directory, config, cancel), "Tunnel connected")
+
+    @mock.patch("iodine_gui.subprocess.run")
+    def test_connection_timeout_attempts_backend_cleanup(self, run):
+        run.side_effect = [
+            subprocess.TimeoutExpired(["powershell"], 180),
+            subprocess.CompletedProcess([], 0, "", ""),
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            with self.assertRaisesRegex(RuntimeError, "Cleanup was attempted"):
+                gui.backend("Connect", directory, directory / "config.env", directory / ".iodine-cancel")
+        self.assertEqual(run.call_count, 2)
+        cleanup_command = run.call_args.args[0]
+        self.assertEqual(cleanup_command[cleanup_command.index("-Action") + 1], "Disconnect")
 
 
 class StatusTests(unittest.TestCase):
@@ -89,6 +143,31 @@ class StatusTests(unittest.TestCase):
         app.update_status('{"State": "Cleanup required"}')
         self.assertIsNone(app.last_sample)
         app.addresses.set.assert_called_with("Local: —    Peer: —")
+
+    def test_disconnect_requests_cancellation_during_connection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = gui.Application.__new__(gui.Application)
+            app.busy = True
+            app.active_action = "Connect"
+            app.cancel_path = Path(directory) / ".iodine-cancel"
+            app.disconnect_button = mock.Mock()
+            app.status = mock.Mock()
+            app.cancel_requested = False
+            app.disconnect()
+            self.assertTrue(app.cancel_path.exists())
+            app.disconnect_button.state.assert_called_with(["disabled"])
+            app.status.set.assert_called_with("Stopping connection and cleaning up...")
+            self.assertTrue(app.cancel_requested)
+
+    def test_closing_during_connection_requests_clean_cancellation(self):
+        app = gui.Application.__new__(gui.Application)
+        app.busy = True
+        app.active_action = "Connect"
+        app.closing = False
+        app.disconnect = mock.Mock()
+        app.close()
+        self.assertTrue(app.closing)
+        app.disconnect.assert_called_once_with()
 
 
 if __name__ == "__main__":

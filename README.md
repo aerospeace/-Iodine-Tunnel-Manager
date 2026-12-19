@@ -1,9 +1,10 @@
 # Iodine Tunnel for Windows
 
 The Windows application provides settings, connect/disconnect controls, tunnel
-addresses and live adapter traffic totals and rates. It uses the existing
-PowerShell tunnel manager and an independently installed Windows iodine client
-with its Wintun driver. The installer does **not** install iodine or Wintun.
+addresses and live adapter traffic totals and rates. The installer bundles the
+official iodine 0.9.1 Windows x64 client, its Wintun and zlib runtime DLLs, and
+the upstream license and Windows readme. It uses the existing PowerShell tunnel
+manager.
 
 ## Installation and use
 
@@ -14,15 +15,18 @@ with its Wintun driver. The installer does **not** install iodine or Wintun.
    prompt. The application and its network operations run elevated; there is
    no additional UAC prompt for connecting or disconnecting.
 3. Enter the domain, public server IPv4 address, port (53), tunnel gateway IPv4,
-   DNS server IPv4, path to `iodine.exe`, and password. **Import...** can read
-   an existing `.env` file. Save settings, or choose whether to save when
+   DNS server IPv4, and password. The bundled iodine client is selected by
+   default; **Browse...** can select a different `iodine.exe`. **Import...** can
+   read an existing `.env` file. Save settings, or choose whether to save when
    connecting or closing. Unsaved settings can also be used for a connection.
 4. Connect. The local address is the tunnel adapter IPv4 address; the peer is
    the configured tunnel gateway. Received/sent totals are Windows adapter
    counters, and rates are calculated from successive samples. They are not
    necessarily counts for the current connection alone.
-5. Disconnect before uninstalling. Closing the window normally disconnects and
-   removes the recorded network changes. If cleanup fails, the window stays
+5. Disconnect before uninstalling. While connecting, **Cancel connection**
+   stops setup and cleans up the changes made so far. Closing during setup also
+   requests cancellation; closing an established session disconnects and
+   removes its recorded network changes. If cleanup fails, the window stays
    open so it can be retried.
 
 Settings are stored in `%LOCALAPPDATA%\IodineTunnel\config.env` for the
@@ -36,20 +40,32 @@ and configuration.
 
 Runtime state and logs are stored in the same folder. A temporary plaintext
 `.connect.env` is used during connection and normally deleted immediately
-afterward; if the application is forcibly terminated, delete that file after
-recovering the session. If the application or computer stops unexpectedly,
+afterward; if the application is forcibly terminated, reopening it and
+refreshing status removes any stale copy. `.gui-connect.log` records connection
+output for troubleshooting. If the application or computer stops unexpectedly,
 reopen it and use **Disconnect / clean up** before connecting again. Do not
 delete `.iodine-state.json` while a session needs cleanup. The GUI refuses to
 overwrite an existing session or another iodine process.
 
+## Bundled software
+
+The installer fetches iodine 0.9.1 from the upstream
+[yarrick/iodine release](https://github.com/yarrick/iodine/releases/tag/v0.9.1)
+and Wintun 0.14.1 from [wintun.net](https://www.wintun.net/), verifies both
+SHA-256 hashes, and confirms that iodine's Wintun DLL matches the official
+binary before packaging. The bundled zlib 1.4 license is also hash-verified.
+The installer includes the upstream iodine, Wintun, and zlib license notices.
+
 ## Build
 
-On Windows, with Python 3.12 and Inno Setup 6 installed:
+On Windows, with Python 3.12 and Inno Setup 6 installed. The build downloads and
+verifies the pinned upstream iodine release:
 
 ```powershell
 python -m pip install pyinstaller==6.11.1
 python -m unittest discover -s tests -v
 python -m PyInstaller --noconfirm --clean --windowed --uac-admin --name "Iodine Tunnel" --add-data "toggle-iodine.ps1;." iodine_gui.py
+.\download-iodine.ps1 -DestinationPath ".\dist\Iodine Tunnel\_internal\iodine"
 & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
 ```
 
