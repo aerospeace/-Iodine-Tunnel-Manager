@@ -1,5 +1,7 @@
 #define AppName "Iodine Tunnel"
-#define AppVersion "1.0.0"
+#ifndef AppVersion
+  #define AppVersion "1.0.0"
+#endif
 
 [Setup]
 AppId={{3B7A9147-A18D-48C4-9EED-997275DC6068}
