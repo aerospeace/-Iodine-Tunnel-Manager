@@ -8,8 +8,8 @@ manager.
 
 ## Installation and use
 
-1. Download the `IodineTunnel-Windows-Setup` artifact from a successful GitHub
-   Actions run and execute `IodineTunnel-Setup.exe`. The installer is unsigned,
+1. Download `IodineTunnel-Setup.exe` from the latest GitHub release and execute
+   it. The installer is unsigned,
    so Windows may display a publisher warning.
 2. Launch **Iodine Tunnel** from the Start menu and approve the administrator
    prompt. The application and its network operations run elevated; there is
@@ -70,7 +70,9 @@ python -m PyInstaller --noconfirm --clean --windowed --uac-admin --name "Iodine 
 ```
 
 The installer is written to `installer-output\IodineTunnel-Setup.exe`.
-GitHub Actions runs the tests and builds and uploads the same installer.
+GitHub Actions runs the tests on every push and pull request. Pushing a version
+tag such as `v1.0.0` also builds the same installer and publishes it as a GitHub
+release. The workflow keeps only the latest installer artifact, for 7 days.
 For development, `python iodine_gui.py` requests elevation on launch.
 
 ## Legacy command-line toggle

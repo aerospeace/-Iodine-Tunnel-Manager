@@ -5,8 +5,11 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build:
+  test:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -15,6 +18,16 @@ jobs:
           python-version: "3.12"
       - name: Run tests
         run: python -m unittest discover -s tests -v
+
+  build:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Install build tools
         run: python -m pip install pyinstaller==6.11.1
       - name: Build application
@@ -28,10 +41,60 @@ jobs:
         run: |
           $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $compiler)) { throw "Inno Setup 6 is not installed on the runner." }
-          & $compiler installer.iss
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          & $compiler "/DAppVersion=$version" installer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: IodineTunnel-Windows-Setup
           path: installer-output\IodineTunnel-Setup.exe
           if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: IodineTunnel-Windows-Setup
+          path: dist
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/IodineTunnel-Setup.exe \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+
+  prune-artifacts:
+    name: Keep only the latest installer artifact
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Delete installer artifacts from older runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_PATTERN: '^IodineTunnel-Windows-Setup$'
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100" \
+            --jq '.artifacts[] | select(.expired | not) | select(.name | test(env.ARTIFACT_PATTERN)) | [.id, .workflow_run.id, .name] | @tsv' \
+            > "$RUNNER_TEMP/artifacts.tsv"
+          if ! cut -f2 "$RUNNER_TEMP/artifacts.tsv" | grep -Fxq "$GITHUB_RUN_ID"; then
+            echo "::notice::This run has no matching artifact, so older ones are kept."
+            exit 0
+          fi
+          # Only older runs: re-running an old tag must not delete a newer build.
+          while IFS=$'\t' read -r id run_id name; do
+            if (( run_id < GITHUB_RUN_ID )); then
+              echo "Deleting $name from run $run_id"
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" ||
+                echo "::warning::Could not delete artifact $id"
+            fi
+          done < "$RUNNER_TEMP/artifacts.tsv"
